@@ -275,7 +275,7 @@
     const foundLate = (l) => l.postedAt && l.time && Math.abs(new Date(l.time) - new Date(l.postedAt)) > 15 * 60000;
     const when = (l) => l.time && l.time.includes("T") ? (foundLate(l) ? "Found " : "") + relTime(l.time) : l.time;
     const posted = (l) => l.postedAt ? new Date(l.postedAt).toLocaleString("en-GB", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
-    const mainLabel = (u) => u.includes("amazon.co.uk") ? "Amazon" : u.includes("leadsitedeals") ? "LeadSite lead" : u.includes("hotukdeals") ? "HUKD" : "Open";
+    const mainLabel = (u) => u.includes("amazon.co.uk") ? "Amazon" : u.includes("leadsitedeals") ? "Lead site" : u.includes("hotukdeals") ? "HUKD" : "Open";
     const linkSet = (l) => [
       l.url ? `<a class="link" href="${esc(l.url)}" target="_blank" rel="noopener">${mainLabel(l.url)}</a>` : "",
       l.supplierUrl ? `<a class="link" href="${esc(l.supplierUrl)}" target="_blank" rel="noopener">Supplier${l.store ? " (" + esc(l.store) + ")" : ""}</a>` : "",
@@ -509,7 +509,7 @@
         </div>
 
         <div class="card flush span-8">
-          <div class="card-head"><div><div class="card-title">Latest deal leads</div><div class="card-sub">LeadSite · Discord</div></div><a class="link" href="#deals">View all</a></div>
+          <div class="card-head"><div><div class="card-title">Latest deal leads</div><div class="card-sub">Lead site · Discord</div></div><a class="link" href="#deals">View all</a></div>
           <div style="margin-top:8px">${leadsTable(D.dealsLive ? D.deals.leads.filter((l) => isProfitLead(l) && !l.status) : D.deals.leads, 6)}</div>
         </div>
 

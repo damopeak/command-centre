@@ -21,8 +21,8 @@ MONITORS = [
     # Argos / TK Maxx (Sourcing tool) and Currys removed at the user's request, 11 Oct 2026
     {"id": "hukd", "name": "HUKD new deals", "store": "HUKD", "script": "hukd_monitor.py", "log": "hukd_monitor.log",
      "kind": "hukd", "lnk": "HUKD Monitor.lnk", "staleMin": 20, "desc": "Every 5 min · every new deal (not waiting for hot), resale filter"},
-    {"id": "leadsite", "name": "LeadSite Deals", "store": "LeadSite", "script": "leadsite_leads_monitor.py", "log": "leadsite_leads_monitor.log",
-     "kind": "leadsite", "lnk": "LeadSite Deals Notifier.lnk", "staleMin": 20, "desc": "New leads on leadsite.example.com/leads"},
+    {"id": "leadsite", "name": "Lead site", "store": "LeadSite", "script": "leadsite_leads_monitor.py", "log": "leadsite_leads_monitor.log",
+     "kind": "leadsite", "lnk": "Lead site Notifier.lnk", "staleMin": 20, "desc": "New leads on leadsite.example.com/leads"},
 ]
 
 TS = re.compile(r"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})")

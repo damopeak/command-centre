@@ -26,7 +26,7 @@ window.DATA = (() => {
         { id: "argos", name: "Argos → Amazon", source: "Sourcing tool scans + price drops", status: "ok", lastRun: "2 min ago", leadsToday: 7, avgRoi: 34, hitRate: "4.1%" },
         { id: "tkmaxx", name: "TK Maxx → Amazon", source: "Sourcing tool scans", status: "ok", lastRun: "6 min ago", leadsToday: 3, avgRoi: 52, hitRate: "2.7%" },
         { id: "hukd", name: "HUKD Hot Deals", source: "Every 5 min · resale filter", status: "ok", lastRun: "1 min ago", leadsToday: 11, avgRoi: 27, hitRate: "8.9%" },
-        { id: "leadsite", name: "LeadSite Deals", source: "New-lead notifier", status: "warn", lastRun: "42 min ago", leadsToday: 2, avgRoi: 45, hitRate: "—" },
+        { id: "leadsite", name: "Lead site", source: "New-lead notifier", status: "warn", lastRun: "42 min ago", leadsToday: 2, avgRoi: 45, hitRate: "—" },
         { id: "oabot", name: "OA Bot", source: "Python online-arbitrage scraper", status: "idle", lastRun: "Yesterday 23:10", leadsToday: 0, avgRoi: 0, hitRate: "—" },
       ],
       leads: [
