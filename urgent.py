@@ -64,10 +64,10 @@ def apply_done(data):
 
 
 # ---------- Alerts ----------
-def _toast(title, body):
+def _toast(title, body, link=None):
     try:
         import discord_reminder
-        discord_reminder.toast(title.replace("<", "").replace("&", "and"), body.replace("<", "").replace("&", "and"))
+        discord_reminder.toast(title.replace("<", "").replace("&", "and"), body.replace("<", "").replace("&", "and"), link)
     except Exception:
         pass
 
@@ -109,7 +109,7 @@ def check(important_data=None, deadline_events=None):
                     when = start.strftime("%a %d %b") + ("" if start.strftime("%H:%M") == "09:00" else start.strftime(" %H:%M"))
                     new.append((k, f"{e['title'][:80]}", f"Due {when} · {e.get('account', '')}", e.get("link")))
         for k, title, body, link in new:
-            _toast(title, body)
+            _toast(title, body, link)   # a click opens the email or calendar event
             _discord(f"**{title}**\n{body}" + (f"\n<{link}>" if link else ""))
             st["sent"][k] = now.isoformat(timespec="minutes")
         cutoff = (now - timedelta(days=30)).isoformat()

@@ -1,7 +1,7 @@
 {
   "name": "Command Centre",
   "short_name": "Command Centre",
-  "description": "Operations dashboard for GA Goods: sales, purchases, money, email and ISA",
+  "description": "Operations dashboard for GA Goods: sales, purchases, claims, money, email and deadlines",
   "start_url": "/#overview",
   "scope": "/",
   "display": "standalone",

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -18,8 +19,8 @@ STARTUP = Path(os.environ.get("APPDATA", "")) / r"Microsoft\Windows\Start Menu\P
 
 MONITORS = [
     # Argos / TK Maxx (Sourcing tool) and Currys removed at the user's request, 11 Oct 2026
-    {"id": "hukd", "name": "HUKD hot deals", "store": "HUKD", "script": "hukd_monitor.py", "log": "hukd_monitor.log",
-     "kind": "hukd", "lnk": "HUKD Monitor.lnk", "staleMin": 20, "desc": "Every 5 min · deals turning HOT, resale filter"},
+    {"id": "hukd", "name": "HUKD new deals", "store": "HUKD", "script": "hukd_monitor.py", "log": "hukd_monitor.log",
+     "kind": "hukd", "lnk": "HUKD Monitor.lnk", "staleMin": 20, "desc": "Every 5 min · every new deal (not waiting for hot), resale filter"},
     {"id": "leadsite", "name": "LeadSite Deals", "store": "LeadSite", "script": "leadsite_leads_monitor.py", "log": "leadsite_leads_monitor.log",
      "kind": "leadsite", "lnk": "LeadSite Deals Notifier.lnk", "staleMin": 20, "desc": "New leads on leadsite.example.com/leads"},
 ]
@@ -136,7 +137,7 @@ def parse(mon):
                               "roi": round(float(roi)), "tag": "price drop" if was else "new line", "via": via.strip(), "url": None})
         elif k == "hukd":
             m = HUKD.search(line)
-            if m:
+            if m and t > _hukd_cleared():   # user: "clear hukd leads on dashboard" (22 Oct 2026)
                 did, title, price, shop = m.groups()
                 leads.append({"t": t, "title": title.strip(), "buy": float(price.replace(",", "")), "sell": None, "profit": None,
                               "roi": None, "tag": shop.strip(), "via": "hot deal",
@@ -154,7 +155,103 @@ def parse(mon):
     return leads, warnings, last_ts, last_event
 
 
+# Posts older than this are hidden from the dashboard (the log itself is kept). Delete the file to show them again.
+HUKD_CLEARED = Path(__file__).parent / "hukd_cleared.json"
+
+
+def _hukd_cleared():
+    try:
+        return datetime.fromisoformat(json.loads(HUKD_CLEARED.read_text(encoding="utf-8"))["at"])
+    except Exception:
+        return datetime.min
+
+
 DISCORD_FILE = Path(__file__).parent / "discord_leads.json"
+
+# A2A from Amazon DE/FR/IT/ES: mains-powered electricals (or anything with a charger/plug) usually ship with an EU plug.
+# The user never sells those (14 Oct 2026), so they're flagged and never marked Top pick. Titles are often German,
+# French, Italian or Spanish, hence the foreign words.
+EU_PLUG = re.compile(
+    r"kettle|toaster|\boven\b|microwave|air ?fryer|deep fryer|vacuum|hoover|steam ?(cleaner|mop)|"
+    r"hair ?dryer|straightener|curling|hot ?brush|\biron\b|coffee machine|espresso machine|bean[- ]to[- ]cup|coffee grinder|"
+    r"blender|food processor|stand ?mixer|hand ?mixer|slow cooker|waffle|sandwich maker|juicer|frother|heater|\bfan\b|"
+    r"dehumidifier|humidifier|air purifier|\bmonitor\b|printer|homebase|home ?base|base station|\brouter\b|mesh wi-?fi|"
+    r"\btv\b|television|soundbar|projector|power supply|\bpsu\b|charger|charging (station|dock)|smart plug|\bsocket\b|"
+    r"extension lead|power strip|pressure washer|lawn ?mower|strimmer|shaver|epilator|electric toothbrush|massage gun|"
+    r"wasserkocher|backofen|mikrowelle|hei(ß|ss)luftfritteuse|staubsauger|haartrockner|f(ö|oe)hn|"
+    r"gl(ä|ae)tteisen|b(ü|ue)geleisen|kaffee(maschine|vollautomat|m(ü|ue)hle)|handmixer|k(ü|ue)chenmaschine|"
+    r"heizl(ü|ue)fter|ventilator|luftentfeuchter|drucker|ladeger(ä|ae)t|netzteil|steckdose|\bstecker\b|rasierer|"
+    r"elektrische zahnb(ü|ue)rste|hochdruckreiniger|"
+    r"bouilloire|grille-pain|\bfour\b|micro-ondes|friteuse|aspirateur|s(è|e)che-cheveux|"
+    r"lisseur|fer (à|a) repasser|machine (à|a) caf(é|e)|moulin (à|a) caf(é|e)|radiateur|ventilateur|imprimante|chargeur|"
+    r"\bprise\b|rasoir|"
+    r"bollitore|tostapane|\bforno\b|microonde|friggitrice|aspirapolvere|asciugacapelli|piastra|"
+    r"ferro da stiro|macchina (da|per il) caff(è|e)|macinacaff(è|e)|\bstufa\b|ventilatore|stampante|caricatore|"
+    r"alimentatore|\bpresa\b|rasoio|"
+    r"hervidor|tostadora|\bhorno\b|microondas|freidora|aspiradora|secador|plancha|"
+    r"cafetera el(é|e)ctrica|molinillo el(é|e)ctrico|calefactor|ventilador|impresora|cargador|enchufe|afeitadora|"
+    r"nespresso|kapselmaschine|power mixer|turntable|plattenspieler|giradischi|tourne-disques?|home ?cinema|heimkino|cine en casa|"
+    r"digital piano|e-?piano|piano (à|a) clavier",
+    re.I)
+NOT_MAINS = re.compile(r"\bAA\b|\bAAA\b|usb[- ]?(powered|betrieben)|battery[- ]powered|batteriebetrieben|(à|a) piles|a pile|a pilas|"
+                       r"replacement|ersatz|recambio|ricambi|\bfilter|cable only|\bcase\b|\bcover\b|\bbag\b|\bhead\b|"
+                       r"trigger|\bbeans?\b|\btap\b|\blabel\b|\bpods?\b|capsules?|bracket|\bmount\b|cutter|\bbits?\b|cast iron|casserole", re.I)
+
+
+def eu_plug_likely(lead):
+    if not re.search(r"amazon\.(de|fr|it|es)/", lead.get("supplierUrl") or ""):
+        return False
+    t = lead.get("title") or ""
+    return bool(EU_PLUG.search(t)) and not NOT_MAINS.search(t)
+
+
+# Drinks never go on the dashboard (user, 31 Oct 2026: "never put drinks on here"). Accessories such as glasses,
+# racks, openers or a spirit level are not drinks.
+DRINK = re.compile(r"\b(gin|vodka|whisk(e)?y|rum|tequila|liqueur|prosecco|champagne|cognac|brandy|bourbon|vermouth|"
+                   r"aperitif|lager|beer|cider|wine|\d+(\.\d+)? ?% ?vol|abv|cola|soft drink|energy drink|lemonade|squash)\b", re.I)
+NOT_DRINK = re.compile(r"glass(es)?|rack|cooler|fridge|chiller|opener|decanter|stopper|aerator|spirit level|\blevel\b|vinegar|"
+                       r"tumbler|shaker|\bkit\b|marzipan|chocolate|truffle|candle|soap|holder|bucket|cabinet|\bbook\b", re.I)
+
+
+def is_drink(lead):
+    t = lead.get("title") or ""
+    return bool(DRINK.search(t)) and not NOT_DRINK.search(t)
+
+
+# When each Discord-check lead first reached the dashboard (user, 7 Nov 2026: a TK Maxx slow cooker saved at 11:29
+# carried its 02:00 price-sheet post time, so it read "10h ago" and sat under newer posts). Leads now sort and age by
+# this; the Posted line under the age still shows the post time. Rows can carry "foundAt" themselves; otherwise the
+# first build that sees a row stamps it (builds run every ~2 min). Rows that were there before this file existed keep
+# their post time, so nothing old jumps to the top.
+FOUND_FILE = Path(__file__).parent / "discord_found.json"
+_found_lock = threading.Lock()
+
+
+def _found_key(l):
+    return f"{l.get('asin') or (l.get('title') or '')[:50]}|{l.get('postedAt') or l.get('time')}|{l.get('channel') or ''}"
+
+
+def found_times(rows):
+    with _found_lock:
+        try:
+            m = json.loads(FOUND_FILE.read_text(encoding="utf-8"))
+            first = False
+        except FileNotFoundError:
+            m, first = {}, True
+        except Exception:
+            return {}   # unreadable: fall back to post times this build, never re-stamp everything as new
+        now = datetime.now().replace(microsecond=0).isoformat()
+        changed = False
+        for l in rows:
+            k = _found_key(l)
+            if k not in m:
+                m[k] = l.get("foundAt") or (l.get("time") if first else now)
+                changed = True
+        if changed:
+            tmp = FOUND_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(m, ensure_ascii=False, indent=0), encoding="utf-8")
+            tmp.replace(FOUND_FILE)
+        return m
 
 
 def discord_source():
@@ -163,19 +260,30 @@ def discord_source():
         d = json.loads(DISCORD_FILE.read_text(encoding="utf-8"))
     except Exception:
         return None, []
+    found = found_times(d.get("leads", []))
     leads = []
     for l in d.get("leads", []):
+        if is_drink(l):
+            continue
         try:
-            t = datetime.fromisoformat(l["time"])
+            posted = datetime.fromisoformat(l["time"])
         except Exception:
             continue
-        leads.append({"t": t, "title": l.get("title", ""), "buy": l.get("buy"), "sell": l.get("sell"), "profit": l.get("profit"),
+        try:
+            t = datetime.fromisoformat(l.get("foundAt") or found.get(_found_key(l)) or l["time"])
+        except Exception:
+            t = posted
+        leads.append({"t": t, "keyT": posted, "title": l.get("title", ""), "buy": l.get("buy"), "sell": l.get("sell"), "profit": l.get("profit"),
                       "roi": l.get("roi"), "tag": l.get("channel", "Discord"), "via": l.get("why", ""),
                       "url": l.get("url") or (f"https://www.amazon.co.uk/dp/{l['asin']}" if l.get("asin") else None),
                       "spm": l.get("spm"), "store": l.get("store"), "asin": l.get("asin"),
                       "supplierUrl": l.get("supplierUrl"), "sasUrl": l.get("sasUrl"), "discordUrl": l.get("discordUrl"),
                       "keepa": l.get("keepa"), "postedAt": l.get("postedAt") or l.get("time"), "channel": l.get("channel"),
                       "topPick": bool(l.get("topPick")), "pickWhy": l.get("pickWhy")})
+        if eu_plug_likely(l):
+            leads[-1].update(euPlug=True, topPick=False, pickWhy=None)
+        if l.get("gated"):   # needs Amazon approval to sell: still a lead, marked in the title so every page shows it (user, 2 Nov 2026)
+            leads[-1].update(title="🔒 GATED: " + leads[-1]["title"], gated=True, gatedWhy=l.get("gatedWhy"), topPick=False, pickWhy=None)
     return d, leads
 
 
@@ -234,27 +342,46 @@ def build():
     stores = [m["store"] for m in MONITORS] + (["Discord"] if ddata is not None else [])
     per_day = {st: [sum(1 for l in all_leads if l["source"] == st and l["t"].date() == d) for d in days] for st in stores}
     out_leads = []
-    # keep every profit-checked lead from the last 14 days, plus the newest HUKD posts
-    recent = [l for l in all_leads if l["source"] != "HUKD" and l["t"].date() >= today - timedelta(days=13)]
+    # keep profit-checked leads from today and yesterday only, plus the newest HUKD posts (user, 15 Nov 2026: "remove all
+    # leads from 2+ days ago in profit leads"; was 14 days). Restocked leads still come back below with today's prices.
+    recent = [l for l in all_leads if l["source"] != "HUKD" and l["t"].date() >= today - timedelta(days=1)]
     recent += [l for l in all_leads if l["source"] == "HUKD"][:80]
     recent.sort(key=lambda l: l["t"], reverse=True)
     statuses = load_statuses()
     seen_keys = set()
     for l in recent:
-        o = {k: v for k, v in l.items() if k != "t"}
+        o = {k: v for k, v in l.items() if k not in ("t", "keyT")}
         o["time"] = l["t"].isoformat()
         o["key"] = lead_key(l)
         if o["key"] in seen_keys:
             continue
         seen_keys.add(o["key"])
         st = statuses.get(o["key"])
-        if st:
+        if st and st.get("status") == RESTOCKED:
+            o.update(_restocked(st))
+        elif st:
             o["status"], o["statusAt"] = st.get("status"), st.get("at")
         out_leads.append(o)
     # leads marked bought/declined/out of stock stay visible in their section even after they age out
     for k, st in statuses.items():
         if k not in seen_keys and st.get("lead"):
-            out_leads.append({**st["lead"], "key": k, "status": st.get("status"), "statusAt": st.get("at")})
+            if st.get("status") == RESTOCKED:
+                out_leads.append({**st["lead"], "key": k, **_restocked(st)})
+            else:
+                out_leads.append({**st["lead"], "key": k, "status": st.get("status"), "statusAt": st.get("at")})
+    # One row per product in Profit leads, at its most recent price (user, 15 Nov 2026: "remove all duplicates from profit
+    # leads, only have the most recent price there"). Leads key on source|ASIN|day, so a product posted on several days
+    # showed several times. Older open copies are hidden here (discord_leads.json keeps them); marked leads keep their sections.
+    newest = {}
+    for o in out_leads:
+        if o.get("status") or o.get("source") == "HUKD":
+            continue
+        ident = o.get("asin") or o.get("url") or (o.get("title") or "").replace("🔒 GATED: ", "")[:60]
+        when = max(o.get("time") or "", o.get("restockedAt") or "")
+        if ident not in newest or when > newest[ident][0]:
+            newest[ident] = (when, o["key"])
+    keep = {k for _, k in newest.values()}
+    out_leads = [o for o in out_leads if o.get("status") or o.get("source") == "HUKD" or o["key"] in keep]
     return {
         "configured": True, "updated": uk_now().strftime("%H:%M"),
         "monitors": monitors, "leads": out_leads,
@@ -267,28 +394,88 @@ def build():
 
 STATUS_FILE = Path(__file__).parent / "leads_status.json"
 STATUSES = ("bought", "declined", "oos")
+# An OOS lead the restock watcher found back in stock and still profitable (user, 15 Nov 2026: "put all the back in
+# stock leads back in the profit leads section as soon as they become available"). It shows as an open profit lead
+# at today's prices; restock.py moves it back to OOS if it sells out or stops passing the rules.
+RESTOCKED = "restocked"
+
+
+def _restocked(st):
+    """Fields that turn a restocked mark into an open lead: today's prices + when it came back (no status)."""
+    now = st.get("now") or {}
+    out = {k: now[k] for k in ("buy", "sell", "profit", "roi") if now.get(k) is not None}
+    lead = st.get("lead") or {}
+    if out.get("buy") is not None and lead.get("buy") is not None and abs(float(out["buy"]) - float(lead["buy"])) >= 0.01:
+        out["was"] = lead["buy"]
+    return dict(out, restockedAt=st.get("at"))
 
 
 def lead_key(l):
     ident = l.get("asin") or l.get("url") or l.get("title", "")[:60]
-    return f"{l.get('source', '')}|{ident}|{l['t'].date() if 't' in l else l.get('time', '')[:10]}"
+    # Discord leads key on the post date (keyT), not the found date, so marks made before 7 Nov 2026 still match
+    when = l.get("keyT") or l.get("t")
+    return f"{l.get('source', '')}|{ident}|{when.date() if when else l.get('time', '')[:10]}"
 
 
-def load_statuses():
+# The web copy sends several marks at once (one thread each). Without the lock they all read the same file and the
+# last write won; a read during a write saw half a file, came back {} and wiped every mark (27 Oct 2026).
+_status_lock = threading.Lock()
+
+
+def _read_statuses(strict=False):
+    if not STATUS_FILE.exists():
+        return {}
     try:
         return json.loads(STATUS_FILE.read_text(encoding="utf-8"))
     except Exception:
+        if strict:
+            raise
         return {}
 
 
+def load_statuses():
+    with _status_lock:
+        return _read_statuses()
+
+
+def _write_statuses(data):
+    tmp = STATUS_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+    for attempt in range(5):
+        try:
+            os.replace(tmp, STATUS_FILE)  # whole-file swap, so a reader never sees half a file
+            break
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.2)
+
+
 def set_status(key, status, lead=None):
-    data = load_statuses()
-    if status in STATUSES:
-        data[key] = {"status": status, "at": datetime.now().isoformat(timespec="minutes"), "lead": lead}
-    else:  # "active" / anything else -> back to the leads list
-        data.pop(key, None)
-    STATUS_FILE.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+    with _status_lock:
+        data = _read_statuses(strict=True)  # never save over marks we couldn't read
+        if status in STATUSES:
+            data[key] = {"status": status, "at": datetime.now().isoformat(timespec="minutes"), "lead": lead}
+        else:  # "active" / anything else -> back to the leads list
+            data.pop(key, None)
+        _write_statuses(data)
     return {"ok": True}
+
+
+def update_statuses(changes):
+    """Restock watcher moves: {key: (expected status, expected at, new record)}. A mark the user changed while the
+    check ran (status or time differs) is left alone. Returns the keys that changed."""
+    done = []
+    with _status_lock:
+        data = _read_statuses(strict=True)
+        for key, (status, at, rec) in changes.items():
+            cur = data.get(key) or {}
+            if cur.get("status") == status and cur.get("at") == at:
+                data[key] = rec
+                done.append(key)
+        if done:
+            _write_statuses(data)
+    return done
 
 
 def start(monitor_id):

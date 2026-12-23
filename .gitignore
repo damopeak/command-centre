@@ -6,6 +6,7 @@
 # Local state, caches and data (keep only *.example.json)
 *.json
 !*.example.json
+!demo_data/*.json
 
 # Logs
 *.log
@@ -14,6 +15,9 @@
 invenno_profile/
 reclaim_profile/
 *_profile/
+claims_assistant/
+autolist_dryrun/
+_archive/
 *.lock
 
 # Bank statements and exports

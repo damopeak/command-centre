@@ -151,6 +151,11 @@ def build():
         try:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             dash_text = _open(page, "/dashboard", ready=r"Recovered \(30d\)\s+£")
+            if "/settings/billing" in page.url:   # unpaid subscription: every page redirects to Billing (seen 23 Oct 2026)
+                text = page.inner_text("main") if page.query_selector("main") else ""
+                status = (re.search(r"Status\s+([A-Za-z ]+?)\s*\n", text) or [None, "Past Due"])[1].strip()
+                return {"configured": True, "pastDue": True, "status": status, "updated": uk_now().strftime("%H:%M"),
+                        "errors": [f"ReclaimHQ subscription is {status}: every page redirects to Settings > Billing until it's paid"]}
             if not _is_logged_in(page):
                 return {"configured": False, "needsLogin": True}
 

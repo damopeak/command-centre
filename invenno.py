@@ -1,4 +1,4 @@
-"""Invenno connector for the Sales page.
+"""Invenno connector for the FBA page.
 
 Invenno (app.invenno.co.uk) already calculates profit with your costs, fees, VAT and refunds,
 so the dashboard reads the same JSON its own dashboard uses, through a saved browser login.
@@ -116,8 +116,12 @@ def build_fba():
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             page.goto(APP_URL, wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(2500)  # let the app refresh its session token
-            if not logged_in(page):
+            try:
+                _check_login(page)
+            except NeedsLogin:
                 return {"configured": False, "needsLogin": True}
+            except InvennoDown as e:
+                return {"configured": True, "invennoDown": True, "errors": [str(e)]}
             raw = _fetch_all(page, urls)
             _capture_session(ctx, page)
         finally:
@@ -222,6 +226,24 @@ class NeedsLogin(Exception):
     pass
 
 
+class InvennoDown(RuntimeError):
+    """Invenno itself is down (e.g. "We'll be right back" scheduled maintenance, 22 Oct 2026), not a lost login."""
+
+
+def _check_login(page):
+    """Raise NeedsLogin only when the probe says unauthorised; a server error or maintenance page is InvennoDown."""
+    status = page.evaluate(f"""async () => {{ try {{ return (await fetch("{PROBE}?from=2020-01-01T00:00:00Z&to=2020-01-02T00:00:00Z", {{credentials: "include"}})).status; }} catch (e) {{ return 0; }} }}""")
+    if status == 200:
+        return
+    try:
+        text = page.inner_text("body")[:3000].lower()
+    except Exception:
+        text = ""
+    if status in (0, 500, 502, 503, 504) or "maintenance" in text or "be right back" in text:
+        raise InvennoDown("Invenno is down for maintenance (not a login problem); it reconnects by itself when it's back")
+    raise NeedsLogin()
+
+
 def _capture_session(ctx, page):
     cookies = ctx.cookies("https://app.invenno.co.uk")
     _session["cookie"] = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
@@ -236,8 +258,7 @@ def refresh_session():
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             page.goto(APP_URL, wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(2000)
-            if not logged_in(page):
-                raise NeedsLogin()
+            _check_login(page)
             _capture_session(ctx, page)
         finally:
             ctx.close()
@@ -254,16 +275,20 @@ def browser_get(paths):
         ctx = _ctx(pw, headless=True)
         try:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            page.goto(APP_URL, wait_until="domcontentloaded", timeout=60000)
+            try:
+                page.goto(APP_URL, wait_until="domcontentloaded", timeout=60000)
+            except Exception as e:   # the site doesn't load at all: down, not a login problem
+                raise InvennoDown(f"Invenno didn't load ({str(e).splitlines()[0][:120]})") from e
             page.wait_for_timeout(2000)
-            if not logged_in(page):
-                raise NeedsLogin()
+            _check_login(page)
             raw = _fetch_all(page, paths)
         finally:
             ctx.close()
     for k, v in raw.items():
         if isinstance(v, dict) and v.get("__status") in (401, 403):
             raise NeedsLogin()
+        if isinstance(v, dict) and (v.get("__status") in (500, 502, 503, 504) or "__error" in v):
+            raise InvennoDown(f"Invenno {k} returned {v.get('__status') or v.get('__error')}")
         if isinstance(v, dict) and ("__status" in v or "__error" in v):
             raise RuntimeError(f"Invenno {k} returned {v.get('__status') or v.get('__error')}")
     return raw

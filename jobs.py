@@ -1,6 +1,7 @@
-"""Job hunt connector: reads a companion job-dashboard site's APIs (Airtable jobs + application tracker Sheet).
+"""Job hunt connector: reads the job dashboard APIs (jobs Google Sheet + application tracker Sheet) on the Command Centre
+web copy (CC_WEB_URL in .env, /api/jd/*; moved there from a separate job-dashboard site on 27 Oct 2026).
 
-The site URL and key live in .env as JOB_DASHBOARD_URL and JOB_DASHBOARD_KEY.
+The job-only key (the site's JD_API_KEY) lives in .env as JOB_DASHBOARD_KEY.
 Test:  python jobs.py
 """
 import json
@@ -11,8 +12,9 @@ from pathlib import Path
 
 from spapi import load_env, uk_now
 
-JOB_SITE = load_env().get("JOB_DASHBOARD_URL", "https://job-dashboard.example.com/").rstrip("/") + "/"
-BASE = JOB_SITE + "api/"
+_SITE = load_env().get("CC_WEB_URL", "https://your-site.example.com").rstrip("/")
+BASE = _SITE + "/api/jd/"
+JOB_SITE = _SITE + "/jobs/"
 
 WAITING = {"Applied, waiting for response", "Waiting for response", "Awaiting reply"}
 IN_PROCESS = {"Online Assessment", "Online Questions", "Screening Call", "Assessment Centre", "Assessment", "Interview",

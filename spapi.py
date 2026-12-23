@@ -1,4 +1,4 @@
-"""Amazon Selling Partner API client for the Sales page (UK marketplace, stdlib only).
+"""Amazon Selling Partner API client for the FBA page (UK marketplace, stdlib only).
 
 Credentials come from .env next to this file:
     SP_API_CLIENT_ID, SP_API_CLIENT_SECRET, SP_API_REFRESH_TOKEN
@@ -7,6 +7,8 @@ Optional:
 Product costs (for profit) come from costs.csv: sku,cost
 """
 import csv
+import gzip
+import io
 import json
 import time
 import urllib.error
@@ -100,10 +102,20 @@ class Client:
         self._expires = time.time() + data.get("expires_in", 3600)
         return self._token
 
-    def get(self, path, params):
-        url = f"{ENDPOINT}{path}?{urllib.parse.urlencode(params, doseq=True)}"
+    def post(self, path, body):
+        return self.get(path, {}, body)
+
+    def patch(self, path, params, body):
+        return self.get(path, params, body, method="PATCH")
+
+    def get(self, path, params, body=None, method=None):
+        url = f"{ENDPOINT}{path}" + (f"?{urllib.parse.urlencode(params, doseq=True)}" if params else "")
         for attempt in range(6):
-            req = urllib.request.Request(url, headers={"x-amz-access-token": self.token(), "Accept": "application/json"})
+            headers = {"x-amz-access-token": self.token(), "Accept": "application/json"}
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(url, headers=headers, data=json.dumps(body).encode() if body is not None else None,
+                                         method=method or ("POST" if body is not None else "GET"))
             try:
                 with urllib.request.urlopen(req, timeout=60) as r:
                     return json.load(r)
@@ -115,6 +127,10 @@ class Client:
                 if e.code == 403:
                     raise SPAPIError(f"Access denied to {path} — the app may be missing a role in Seller Central. {detail}") from e
                 raise SPAPIError(f"{path} returned {e.code}: {detail}") from e
+            except (TimeoutError, urllib.error.URLError, ConnectionError) as e:  # slow or dropped connection: try again
+                if attempt == 5:
+                    raise SPAPIError(f"{path} kept timing out: {e}") from e
+                time.sleep(3 * (attempt + 1))
         raise SPAPIError(f"{path} kept being rate-limited")
 
 
@@ -299,5 +315,249 @@ def build_fba():
     return result
 
 
+# ---------- Live Amazon feed for the FBA page (hybrid: Invenno keeps profit, ROI and eBay) ----------
+KEYS = ("SP_API_CLIENT_ID", "SP_API_CLIENT_SECRET", "SP_API_REFRESH_TOKEN")
+ITEMS = ROOT / "spapi_items.json"      # order lines already fetched, so each order costs one call only
+STOCK_EVERY = 15 * 60                  # a full stock pull is ~30 pages (about a minute)
+SOLD_EVERY = 3 * 3600                  # 30-day units per SKU come from an orders report
+
+
+def _z(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _uk_time(iso):
+    dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    return (dt + uk_offset(dt)).strftime("%H:%M")
+
+
+def sales_summary(client):
+    """Today, the same time yesterday, all of yesterday and month to date (Amazon UK, includes pending orders)."""
+    now = uk_now().replace(microsecond=0)
+    today = now.date()
+    mid = now.replace(hour=0, minute=0, second=0)
+    first = min(mid.replace(day=1), mid - timedelta(days=1))
+    days = client.get("/sales/v1/orderMetrics", {
+        "marketplaceIds": MARKETPLACE, "interval": f"{first.isoformat()}--{(now + timedelta(minutes=1)).isoformat()}",
+        "granularity": "Day", "granularityTimeZone": "Europe/London"}).get("payload", [])
+    so_far = client.get("/sales/v1/orderMetrics", {
+        "marketplaceIds": MARKETPLACE, "interval": f"{(mid - timedelta(days=1)).isoformat()}--{(now - timedelta(days=1)).isoformat()}",
+        "granularity": "Total"}).get("payload", [])
+
+    def pack(rows):
+        return {"sales": round(sum(float(r["totalSales"]["amount"]) for r in rows), 2),
+                "units": sum(int(r["unitCount"]) for r in rows), "orders": sum(int(r["orderCount"]) for r in rows)}
+
+    month = str(today)[:7]
+    return {"today": pack([r for r in days if r["interval"][:10] == str(today)]),
+            "yesterday": pack([r for r in days if r["interval"][:10] == str(today - timedelta(days=1))]),
+            "sameTimeYesterday": pack(so_far),
+            "month": pack([r for r in days if r["interval"][:7] == month])}
+
+
+def orders_today(client):
+    """Today's orders, newest first, with their lines (no buyer details)."""
+    mid = uk_now().replace(hour=0, minute=0, second=0, microsecond=0)
+    params, orders = {"MarketplaceIds": MARKETPLACE, "CreatedAfter": _z(mid)}, []
+    while True:
+        p = client.get("/orders/v0/orders", params).get("payload", {})
+        orders += p.get("Orders", [])
+        if not p.get("NextToken"):
+            break
+        params = {"MarketplaceIds": MARKETPLACE, "NextToken": p["NextToken"]}
+        time.sleep(1)
+    try:
+        seen = json.loads(ITEMS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        seen = {}
+    out = []
+    for o in sorted(orders, key=lambda o: o["PurchaseDate"], reverse=True):
+        oid, st = o["AmazonOrderId"], o["OrderStatus"]
+        cached = seen.get(oid) or {}
+        items = cached.get("items")
+        # pending orders come back without prices: ask again once the status moves on
+        if items is None or (cached.get("status") != st and any(i["price"] is None for i in items)):
+            try:
+                lines = client.get(f"/orders/v0/orders/{oid}/orderItems", {}).get("payload", {}).get("OrderItems", [])
+                items = [{"asin": i.get("ASIN"), "sku": i.get("SellerSKU"), "title": i.get("Title") or i.get("SellerSKU"),
+                          "qty": int(i.get("QuantityOrdered") or 0),
+                          "price": float(i["ItemPrice"]["Amount"]) if i.get("ItemPrice") else None} for i in lines]
+                seen[oid] = {"d": str(mid.date()), "status": st, "items": items}
+                time.sleep(0.5)
+            except SPAPIError:
+                items = items or []
+        out.append({"id": oid, "time": _uk_time(o["PurchaseDate"]), "status": st,
+                    "total": float(o["OrderTotal"]["Amount"]) if o.get("OrderTotal") else None,
+                    "business": bool(o.get("IsBusinessOrder")), "fbm": o.get("FulfillmentChannel") == "MFN",
+                    "items": [dict(i) for i in items]})
+    keep = str(mid.date() - timedelta(days=3))
+    ITEMS.write_text(json.dumps({k: v for k, v in seen.items() if v.get("d", "") >= keep}), encoding="utf-8")
+    _estimate(client, out, seen)
+    return out
+
+
+def _estimate(client, orders, seen):
+    """Amazon hides prices until an order leaves Pending: estimate them from your listing price
+    (or the last price that SKU sold for) and mark them as estimates."""
+    last = {}
+    for v in seen.values():
+        for i in v.get("items") or []:
+            if i.get("price") and i.get("qty"):
+                last[i["sku"]] = i["price"] / i["qty"]
+    need = sorted({i["sku"] for o in orders if o["status"] != "Canceled" for i in o["items"] if i["price"] is None and i["sku"]})
+    listing = {}
+    for n in range(0, len(need), 20):
+        try:
+            d = client.get("/products/pricing/v0/price", {"MarketplaceId": MARKETPLACE, "ItemType": "Sku", "Skus": ",".join(need[n:n + 20])})
+        except SPAPIError:
+            break
+        for p in d.get("payload", []):
+            offers = (p.get("Product") or {}).get("Offers") or []
+            price = ((offers[0].get("BuyingPrice") or {}).get("ListingPrice") or {}).get("Amount") if offers else None
+            if price:
+                listing[p.get("SellerSKU")] = float(price)
+        time.sleep(2.1)
+    for o in orders:
+        for i in o["items"]:
+            unit = listing.get(i["sku"]) or last.get(i["sku"])
+            if i["price"] is None and unit and o["status"] != "Canceled":
+                i["price"], i["est"] = round(unit * i["qty"], 2), True
+        if o["total"] is None and o["status"] != "Canceled":
+            o["total"] = round(sum(i["price"] or 0 for i in o["items"]), 2) or None
+            o["est"] = any(i.get("est") for i in o["items"])
+
+
+def stock(client):
+    """Every SKU's FBA quantities (UK)."""
+    rows, token = [], None
+    while True:
+        params = {"granularityType": "Marketplace", "granularityId": MARKETPLACE, "marketplaceIds": MARKETPLACE, "details": "true"}
+        if token:
+            params["nextToken"] = token
+        data = client.get("/fba/inventory/v1/summaries", params)
+        for s in data.get("payload", {}).get("inventorySummaries", []):
+            d = s.get("inventoryDetails") or {}
+            rows.append({
+                "sku": s.get("sellerSku"), "asin": s.get("asin"), "title": s.get("productName") or s.get("sellerSku"),
+                "available": d.get("fulfillableQuantity", 0),
+                "inbound": d.get("inboundWorkingQuantity", 0) + d.get("inboundShippedQuantity", 0) + d.get("inboundReceivingQuantity", 0),
+                "reserved": (d.get("reservedQuantity") or {}).get("totalReservedQuantity", 0),
+                "unfulfillable": (d.get("unfulfillableQuantity") or {}).get("totalUnfulfillableQuantity", 0),
+                "researching": (d.get("researchingQuantity") or {}).get("totalResearchingQuantity", 0),
+            })
+        token = (data.get("pagination") or {}).get("nextToken")
+        if not token:
+            return rows
+        time.sleep(0.6)
+
+
+def sold_30(client):
+    """Units ordered per SKU in the last 30 days, from Amazon's all-orders report (cancelled orders left out)."""
+    start = _z(datetime.now(timezone.utc) - timedelta(days=30))
+    rid = client.post("/reports/2021-06-30/reports", {"reportType": "GET_FLAT_FILE_ALL_ORDERS_DATA_BY_ORDER_DATE_GENERAL",
+                                                      "marketplaceIds": [MARKETPLACE], "dataStartTime": start})["reportId"]
+    for _ in range(90):
+        time.sleep(10)
+        st = client.get(f"/reports/2021-06-30/reports/{rid}", {})
+        if st["processingStatus"] == "DONE":
+            break
+        if st["processingStatus"] == "CANCELLED":  # Amazon cancels the report when there is no data
+            return {}
+        if st["processingStatus"] == "FATAL":
+            raise SPAPIError("Amazon could not build the 30-day orders report")
+    else:
+        raise SPAPIError("The 30-day orders report took too long")
+    doc = client.get(f"/reports/2021-06-30/documents/{st['reportDocumentId']}", {})
+    with urllib.request.urlopen(doc["url"], timeout=120) as r:
+        raw = r.read()
+    if doc.get("compressionAlgorithm") == "GZIP":
+        raw = gzip.decompress(raw)
+    sold = defaultdict(int)
+    for row in csv.DictReader(io.StringIO(raw.decode("utf-8", errors="replace")), delimiter="\t"):
+        if row.get("order-status") != "Cancelled" and row.get("sales-channel", "Amazon.co.uk") == "Amazon.co.uk":
+            try:
+                sold[row["sku"]] += int(row.get("quantity") or 0)
+            except (KeyError, ValueError):
+                pass
+    return dict(sold)
+
+
+def _alerts(rows):
+    out = []
+    low = [r for r in rows if r["sold30"] and r["available"] and r["cover"] is not None and r["cover"] < 7]
+    for r in sorted(low, key=lambda r: r["cover"])[:5]:
+        out.append({"type": "amber", "title": f"{(r['title'] or r['sku'])[:60]}: {r['available']} left",
+                    "meta": f"Sold {r['sold30']} in 30 days · ~{r['cover']} days of cover · {r['inbound']} inbound"})
+    gone = [r for r in rows if r["sold30"] and not r["available"]]
+    if gone:
+        coming = sum(1 for r in gone if r["inbound"])
+        out.append({"type": "amber", "title": f"{len(gone)} SKUs that sold in the last 30 days are out of stock",
+                    "meta": "Best sellers: " + ", ".join((r["title"] or r["sku"])[:30] for r in gone[:3])
+                            + (f" · {coming} have stock inbound" if coming else "")})
+    unf = [r for r in rows if r["unfulfillable"]]
+    if unf:
+        out.append({"type": "amber", "title": f"{sum(r['unfulfillable'] for r in unf)} units unfulfillable across {len(unf)} SKUs",
+                    "meta": "Damaged or defective: create a removal order or check for a reimbursement"})
+    lost = [r for r in rows if r["researching"]]
+    if lost:
+        out.append({"type": "amber", "title": f"{sum(r['researching'] for r in lost)} units being researched by Amazon",
+                    "meta": "Missing in the warehouse: Amazon reimburses them if they aren't found"})
+    return out
+
+
+def refresh(prev=None, stock_now=False):
+    """One refresh for the dashboard. Sales and orders every call; stock and 30-day units when they are due."""
+    env = load_env()
+    if not all(env.get(k) for k in KEYS):
+        return {"configured": False}
+    prev, client, t = prev or {}, Client(env), time.time()
+    out = {k: prev[k] for k in ("today", "yesterday", "sameTimeYesterday", "month", "orders", "stockRaw", "stockAt", "sold30", "soldAt") if k in prev}
+    out.update({"configured": True, "errors": []})
+    for name, job in (("sales", lambda: out.update(sales_summary(client))),
+                      ("orders", lambda: out.update(orders=orders_today(client)))):
+        try:
+            job()
+        except SPAPIError as e:
+            out["errors"].append(f"Amazon {name}: {e}")
+    if stock_now or t - out.get("stockAt", 0) > STOCK_EVERY:
+        try:
+            out["stockRaw"], out["stockAt"] = stock(client), t
+        except SPAPIError as e:
+            out["errors"].append(f"Amazon stock: {e}")
+    if t - out.get("soldAt", 0) > SOLD_EVERY:
+        try:
+            out["sold30"], out["soldAt"] = sold_30(client), t
+        except SPAPIError as e:
+            out["errors"].append(f"Amazon 30-day sales: {e}")
+            out["soldAt"] = t - SOLD_EVERY + 1800  # try again in 30 minutes
+
+    sold = out.get("sold30") or {}
+    rows = []
+    for r in out.get("stockRaw") or []:
+        n = sold.get(r["sku"], 0)
+        if not (r["available"] or r["inbound"] or r["reserved"] or r["unfulfillable"] or r["researching"] or n):
+            continue
+        rows.append({**r, "sold30": n, "cover": round(r["available"] / (n / 30)) if n else None})
+    # in stock first (best sellers at the top), then what has sold out
+    rows.sort(key=lambda r: (not (r["available"] or r["inbound"] or r["reserved"]), -r["sold30"], -(r["available"] + r["inbound"])))
+    totals = {k: sum(r[k] for r in rows) for k in ("available", "inbound", "reserved", "unfulfillable", "researching")}
+    out["stock"] = {"rows": rows, "totals": totals, "skus": sum(1 for r in rows if r["available"] or r["inbound"] or r["reserved"]),
+                    "updated": datetime.fromtimestamp(out["stockAt"]).strftime("%H:%M") if out.get("stockAt") else None,
+                    "soldUpdated": datetime.fromtimestamp(out["soldAt"]).strftime("%H:%M") if out.get("soldAt") and sold else None}
+    out["alerts"] = _alerts(rows)
+    out["updated"] = uk_now().strftime("%H:%M")
+    return out
+
+
+def public(d):
+    """What the browser gets: the raw stock list stays on the server."""
+    return {k: v for k, v in d.items() if k not in ("stockRaw", "sold30")}
+
+
 if __name__ == "__main__":
-    print(json.dumps(build_fba(), indent=2)[:4000])
+    d = refresh()
+    print(json.dumps({k: v for k, v in public(d).items() if k != "stock"}, indent=1)[:3000])
+    s = d.get("stock") or {}
+    print("stock totals", s.get("totals"), "skus", s.get("skus"), "rows", len(s.get("rows") or []), "updated", s.get("updated"), "sold", s.get("soldUpdated"))
+    for r in (s.get("rows") or [])[:8]:
+        print(r)

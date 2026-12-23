@@ -5,12 +5,13 @@ Tokens: bank_tokens.json (local only). Transactions: bank_transactions.json (las
 Sandbox while the client id starts with "sandbox-"; live otherwise.
 """
 import json
+import re
 import secrets
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from spapi import load_env
@@ -20,7 +21,20 @@ TOKENS = ROOT / "bank_tokens.json"
 TXNS = ROOT / "bank_transactions.json"
 DAYS = 90
 SCOPES = "info accounts balance cards transactions offline_access"
-_pending = {}   # state -> redirect_uri (CSRF protection for the connect flow)
+PENDING = ROOT / "bank_pending.json"   # state -> redirect_uri (CSRF protection); on disk so a server restart mid-connect is fine
+
+
+def _pend(update=None, pop=None):
+    try:
+        p = json.loads(PENDING.read_text(encoding="utf-8"))
+    except Exception:
+        p = {}
+    p = {k: v for k, v in p.items() if v.get("at", 0) > time.time() - 3600}   # links live for an hour
+    out = p.pop(pop, {}).get("uri") if pop else None
+    if update:
+        p[update[0]] = {"uri": update[1], "at": time.time()}
+    PENDING.write_text(json.dumps(p), encoding="utf-8")
+    return out
 
 
 def _cfg():
@@ -49,7 +63,7 @@ def _save(d):
 def connect_url(redirect_uri):
     c = _cfg()
     state = secrets.token_urlsafe(16)
-    _pending[state] = redirect_uri
+    _pend(update=(state, redirect_uri))
     providers = "uk-cs-mock uk-ob-all uk-oauth-all" if c["sandbox"] else "uk-ob-all uk-oauth-all"
     q = urllib.parse.urlencode({"response_type": "code", "client_id": c["id"], "scope": SCOPES, "redirect_uri": redirect_uri,
                                 "providers": providers, "state": state})
@@ -81,7 +95,7 @@ def _api(conn, path):
 
 
 def callback(code, state):
-    redirect_uri = _pending.pop(state, None)
+    redirect_uri = _pend(pop=state)
     if not redirect_uri:
         raise ValueError("This bank link has expired or was already used. Click Connect bank again.")
     t = _token({"grant_type": "authorization_code", "code": code, "redirect_uri": redirect_uri})
@@ -116,7 +130,9 @@ def sync():
         return {"configured": False}
     d = _load()
     frm = (datetime.now(timezone.utc) - timedelta(days=DAYS)).strftime("%Y-%m-%dT00:00:00Z")
+    frm_short = (datetime.now(timezone.utc) - timedelta(days=DAYS - 3)).strftime("%Y-%m-%dT00:00:00Z")
     to = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    prev = cached().get("transactions") or []
     sources, txns, errors = [], [], []
     for conn in d["connections"]:
         for kind in ("accounts", "cards"):
@@ -142,12 +158,24 @@ def sync():
                 try:
                     rows = _api(conn, f"/data/v1/{kind}/{aid}/transactions?from={frm}&to={to}")
                 except Exception as e:
-                    errors.append(f"{label}: {e}")
-                    continue
-                for t in rows:
+                    rows = None
+                    # full 90 days only right after approval; later banks allow ~89 (Tide says 403 "Access denied" for 90)
+                    if "sca_exceeded" in str(e) or "403" in str(e):
+                        try:
+                            rows = _api(conn, f"/data/v1/{kind}/{aid}/transactions?from={frm_short}&to={to}")
+                        except Exception as e2:
+                            e = e2
+                    if rows is None:
+                        errors.append(f"{label}: {str(e)[:160]}")
+                        txns += [t for t in prev if t.get("sourceId") == aid]   # keep what we had
+                        continue
+                # history the bank no longer lets us re-read stays from the earlier sync
+                first = min((t.get("timestamp") or "")[:10] for t in rows) if rows else to[:10]
+                txns += [t for t in prev if t.get("sourceId") == aid and t["date"] < first]
+                for t in rows:   # card feeds report purchases as positive; the ledger uses negative = money out
                     txns.append({
                         "id": t.get("transaction_id"), "date": (t.get("timestamp") or "")[:10], "time": t.get("timestamp"),
-                        "amount": t.get("amount"), "currency": t.get("currency"), "description": t.get("description") or "",
+                        "amount": (-t["amount"] if kind == "cards" and t.get("amount") is not None else t.get("amount")), "currency": t.get("currency"), "description": t.get("description") or "",
                         "merchant": t.get("merchant_name") or "", "type": t.get("transaction_type"),
                         "category": t.get("transaction_category"), "classification": t.get("transaction_classification") or [],
                         "source": label, "sourceId": aid, "provider": conn["provider"],
@@ -204,7 +232,8 @@ def load_csv():
         h = set(rows[0].keys())
         kind = ("capitalontap" if {"Clearance Date", "Merchant Name", "Card Ending"} <= h else
                 "amex" if {"Date", "Description", "Amount"} <= h and any("Card Member" in k or "Account #" in k for k in h) else
-                "revolut" if {"Date started (UTC)", "Amount", "Description"} <= h or {"Completed Date", "Amount", "Description"} <= h else None)
+                "revolut" if {"Date started (UTC)", "Amount", "Description"} <= h or {"Completed Date", "Amount", "Description"} <= h else
+                "metro" if {"Date", "Details", "Transaction Type", "In", "Out"} <= h else None)
         files.append({"file": f.name, "rows": len(rows), "format": kind or "unknown"})
         for i, r in enumerate(rows):
             if kind == "capitalontap":
@@ -240,6 +269,15 @@ def load_csv():
                      "origCurrency": oc or None, "origAmount": (-abs(_num(r.get("Orig amount")) or 0) if amt < 0 else abs(_num(r.get("Orig amount")) or 0)) if oc else None,
                      "merchant": (r.get("Description") or "").strip(), "type": r.get("Type"), "category": r.get("Category"), "classification": [],
                      "source": "Revolut Business" + (f" · {r.get('Account')}" if r.get("Account") else ""), "provider": "Revolut (CSV)"}
+            elif kind == "metro":   # Metro Bank business "Advanced Search" export: separate In / Out columns
+                inn, outt = _num(r.get("In")), _num(r.get("Out"))
+                if inn is None and outt is None:
+                    continue
+                det = (r.get("Details") or "").strip()
+                det = det.split("-&-")[0].rstrip("-& ") or (r.get("Transaction Type") or "").strip()
+                t = {"date": _dmy(r["Date"]), "amount": (inn or 0) - (outt or 0), "currency": "GBP", "description": det,
+                     "merchant": det.split("-")[0].strip(), "type": r.get("Transaction Type"), "category": None, "classification": [],
+                     "source": "Metro Bank", "provider": "Metro Bank (CSV)"}
             else:
                 continue
             if not t["date"]:
@@ -281,11 +319,45 @@ def load_csv():
     return merged, files
 
 
+def _dedupe_live(live, csv_rows):
+    """Amex lists a supplementary card's payments under the main card as well, and the CSV exports overlap the live
+    feed. Keep each payment once: the supplementary-card copy first, and the CSV copy (its ids are already in the sheet)."""
+    from collections import Counter
+    norm = lambda s: re.sub(r"[^a-z0-9]", "", (s or "").lower())[:20]
+    seen, out = set(), []
+    for t in sorted(live, key=lambda t: "Supplementary" not in t.get("source", "")):
+        k = (t.get("provider"), t["date"], round(t["amount"] or 0, 2), norm(t["description"]))
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(t)
+    def fam(t):   # same bank whether it came from a CSV export or the live feed
+        txt = f"{t.get('provider')} {t.get('source')}"
+        if re.search(r"amex|american express", txt, re.I):
+            return "amex"
+        return re.sub(r"\s*\(csv\)", "", (t.get("provider") or ""), flags=re.I).lower()
+    pool = {}
+    for c in csv_rows:
+        pool.setdefault((fam(c), round(c["amount"] or 0, 2)), []).append(date.fromisoformat(c["date"]))
+    keep = []
+    for t in out:
+        if not t["amount"]:   # £0.00 card checks (e.g. Revolut "Amazon Eu" verifications)
+            continue
+        days = pool.get((fam(t), round(t["amount"], 2))) or []
+        d = date.fromisoformat(t["date"])
+        hit = next((x for x in days if abs((x - d).days) <= 3), None)   # banks date some payments a day or two apart
+        if hit is not None:
+            days.remove(hit)
+            continue
+        keep.append(t)
+    return keep
+
+
 def ledger_transactions(days=DAYS):
     """Real transactions for the ledger: CSV exports + live TrueLayer feeds (sandbox test data is excluded)."""
     rows, files = load_csv()
     live = cached()
     if live.get("configured") and not live.get("sandbox"):
-        rows += live.get("transactions") or []
+        rows += _dedupe_live(live.get("transactions") or [], rows)
     cutoff = (datetime.now() - timedelta(days=days)).date().isoformat()
     return [t for t in rows if t["date"] >= cutoff], files

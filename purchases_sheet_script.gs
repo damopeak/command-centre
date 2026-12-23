@@ -1,6 +1,10 @@
 // Purchases Tracker sync. Paste this into the sheet: Extensions > Apps Script, replace everything, Save.
-// Then Run > setup (styles the sheet now) and Deploy > New deployment > Web app (Execute as: Me, Access: Anyone).
+// Then Run > setup (styles the sheet now), and Deploy > New deployment > Web app (Execute as: Me, Access: Anyone).
+// Updating: paste, Save, Run > authorisePurchases once (v8), then Deploy > Manage deployments > Edit > Version: New version.
 // The Command Centre posts every order here every 20 minutes. Rows are added or updated, never deleted.
+// v9 (25 Oct 2026): one row per order. Rows that share a Key collapse into the newest, keeping whatever you typed in
+// Paid with / Action / Checked / Notes on any copy; an order whose Key changed (body.retire: old Key -> new Key) folds
+// its old row into the new one the same way.
 // Oldest orders at the top; new ones appear as you scroll down. Your columns (Paid with, Action, Checked) are never overwritten.
 const TOKEN = "CHANGE_ME";   // must match SHEET_WEBHOOK_TOKEN in .env
 // Columns. The Command Centre fills the "managed" ones; "yours" are never overwritten.
@@ -50,6 +54,7 @@ function doPost(e) {
   const body = JSON.parse(e.postData.contents || "{}");
   if (body.token !== TOKEN) return out_({ ok: false, error: "bad token" });
   if (body.action === "calendar") return out_(calendar_(body.events || [], body.remove || []));
+  if (body.action === "purchases") return out_(purchases_());
   const lock = LockService.getDocumentLock(); lock.waitLock(30000);
   try {
     const sh = sheet_();
@@ -58,8 +63,9 @@ function doPost(e) {
     const width = Math.max(sh.getLastColumn(), NCOL);
     const oldHead = sh.getRange(HEADER_ROW, 1, 1, width).getValues()[0].map(String);
     const raw = last >= FIRST ? sh.getRange(FIRST, 1, last - FIRST + 1, width).getValues() : [];
-    const existing = raw.map(r => HEADERS.map(h => { const i = oldHead.indexOf(h); return i >= 0 ? r[i] : (h === "Checked" ? false : ""); }))
+    const before = raw.map(r => HEADERS.map(h => { const i = oldHead.indexOf(h); return i >= 0 ? r[i] : (h === "Checked" ? false : ""); }))
                         .filter(r => r[COL.Key - 1]);
+    const existing = collapse_(before, body.retire || {});
     sh.getRange(HEADER_ROW, 1, 1, NCOL).setValues([HEADERS]);
     if (width > NCOL) sh.getRange(HEADER_ROW, NCOL + 1, 1, width - NCOL).clearContent();
     const index = {}; existing.forEach((r, i) => { if (r[COL.Key - 1]) index[r[COL.Key - 1]] = i; });
@@ -96,8 +102,27 @@ function doPost(e) {
     }
     format_(sh);
     const tx = body.transactions && body.transactions.length ? transactions_(body.transactions) : { answers: {} };
-    return out_({ ok: true, v: 5, added: appends.length, updated: updated, total: all.length, notes: notesBack, answers: tx.answers, txTotal: tx.total });
+    const vat = body.vatInvoices && body.vatInvoices.length ? vatInvoices_(body.vatInvoices) : { total: 0 };
+    return out_({ ok: true, v: 9, added: appends.length, updated: updated, total: all.length, collapsed: before.length - existing.length,
+                  notes: notesBack, answers: tx.answers, txTotal: tx.total, vatTotal: vat.total });
   } finally { lock.releaseLock(); }
+}
+
+// One row per Key (v9). A row whose Key was retired takes the new Key; copies of one Key collapse into the newest, and an
+// empty Paid with / Action / Notes (or unticked Checked) on it takes the value from an older copy.
+function collapse_(rows, retire) {
+  const K = COL.Key - 1, U = COL["Last updated"] - 1, mine = YOURS.concat(["Notes"]).map(h => COL[h] - 1);
+  const when = (v) => v instanceof Date ? v.getTime() : (Date.parse(String(v).replace(" ", "T")) || 0);
+  const at = {}, out = [];
+  rows.forEach(r => {
+    r[K] = String(retire[r[K]] || r[K]);
+    const j = at[r[K]];
+    if (j === undefined) { at[r[K]] = out.length; out.push(r); return; }
+    const a = out[j], newer = when(r[U]) > when(a[U]) ? r : a, older = newer === r ? a : r;
+    mine.forEach(c => { if (newer[c] === "" || newer[c] === null || newer[c] === false) newer[c] = older[c]; });
+    out[j] = newer;
+  });
+  return out;
 }
 
 function letter_(c) { let s = ""; while (c > 0) { const m = (c - 1) % 26; s = String.fromCharCode(65 + m) + s; c = Math.floor((c - 1) / 26); } return s; }
@@ -176,9 +201,15 @@ function format_(sh) {
   const want = sh.getRange(HEADER_ROW, 1, sh.getMaxRows() - HEADER_ROW + 1, NCOL);
   const f = sh.getFilter();
   if (!f) want.createFilter();
-  else if (f.getRange().getNumRows() < want.getNumRows() || f.getRange().getRow() !== HEADER_ROW) {
-    const saved = []; for (let c = 1; c <= NCOL; c++) { const cr = f.getColumnFilterCriteria(c); if (cr) saved.push([c, cr.copy().build()]); }
-    f.remove(); const nf = want.createFilter(); saved.forEach(([c, cr]) => nf.setColumnFilterCriteria(c, cr));
+  else {
+    const fr = f.getRange();
+    if (fr.getNumRows() < want.getNumRows() || fr.getRow() !== HEADER_ROW || fr.getColumn() !== 1 || fr.getNumColumns() < NCOL) {
+      // Keep any filters you set, but only read the columns the old filter covers: reading past its last column
+      // throws "Those columns are out of bounds" and stopped every sync (20 Oct 2026)
+      const saved = [];
+      for (let c = fr.getColumn(); c <= fr.getLastColumn(); c++) { const cr = f.getColumnFilterCriteria(c); if (cr && c <= NCOL) saved.push([c, cr.copy().build()]); }
+      f.remove(); const nf = want.createFilter(); saved.forEach(([c, cr]) => nf.setColumnFilterCriteria(c, cr));
+    }
   }
 
   // Widths
@@ -193,7 +224,7 @@ const TX = ["Date", "Card / account", "Merchant", "Description", "Amount", "Orig
 const TX_YOURS = ["Your category", "Note"];
 const TXC = {}; TX.forEach((h, i) => TXC[h] = i + 1);
 const CATS = ["Stock", "Prep fees", "Shipping & postage", "Amazon fees", "Amazon payouts", "Refunds", "Software & subscriptions",
-  "Phone & internet", "Accountant", "Bank fees", "Fuel", "Train", "Parking", "Meals", "Transfers", "Other / not sure"];
+  "Phone & internet", "Accountant", "Bank fees", "Fuel", "Train", "Parking", "Meals", "Tax (VAT / HMRC)", "Transfers", "Other / not sure"];
 
 function transactions_(rows) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -249,6 +280,55 @@ function transactions_(rows) {
   return { answers: answers, total: existing.length };
 }
 
+// ---------- VAT invoices tab (v7): orders from UK suppliers that charged VAT, and whether the invoice has arrived ----------
+const VAT = ["Ordered", "Supplier", "Order number", "VAT £", "Status", "Requested", "Reminded", "Invoice saved", "Key"];
+const VC = {}; VAT.forEach((h, i) => VC[h] = i + 1);
+const VAT_STATUS_COLOURS = {   // background, text
+  "Received": ["#cff3e2", "#0b5d3b"], "Invoice link in email": ["#cff3e2", "#0b5d3b"], "Invoice in email": ["#cff3e2", "#0b5d3b"],
+  "Requested": ["#ffecc2", "#7a4b00"], "Reminded": ["#ffecc2", "#7a4b00"], "Missing": ["#fbd5da", "#8f1d2c"],
+  "Would send": ["#e3e7f1", "#2f3b57"], "Waiting": ["#e3e7f1", "#2f3b57"], "No contact": ["#e3e7f1", "#2f3b57"],
+};
+
+function vatInvoices_(rows) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sh = ss.getSheetByName("VAT invoices") || ss.insertSheet("VAT invoices");
+  if (sh.getMaxColumns() < VAT.length) sh.insertColumnsAfter(sh.getMaxColumns(), VAT.length - sh.getMaxColumns());
+  const last = sh.getLastRow(), width = Math.max(sh.getLastColumn(), VAT.length);
+  const head = last ? sh.getRange(1, 1, 1, width).getValues()[0].map(String) : [];
+  const existing = last > 1 ? sh.getRange(2, 1, last - 1, width).getValues().map(r => VAT.map(h => { const i = head.indexOf(h); return i >= 0 ? r[i] : ""; })).filter(r => r[VC.Key - 1]) : [];
+  const index = {}; existing.forEach((r, i) => index[r[VC.Key - 1]] = i);
+  rows.forEach(r => {
+    const vals = VAT.map(h => r[h] === undefined || r[h] === null ? "" : r[h]);
+    const i = index[r.Key];
+    if (i === undefined) existing.push(vals); else existing[i] = vals;   // upsert by Key, never delete
+  });
+  const when = (v) => v instanceof Date ? v.getTime() : (Date.parse(String(v)) || 0);
+  existing.sort((a, b) => when(a[0]) - when(b[0]));   // oldest at the top, like Orders
+  sh.getRange(1, 1, 1, VAT.length).setValues([VAT]);
+  if (width > VAT.length) sh.getRange(1, VAT.length + 1, 1, width - VAT.length).clearContent();
+  const need = existing.length + 101;
+  if (sh.getMaxRows() < need) sh.insertRowsAfter(sh.getMaxRows(), need - sh.getMaxRows());
+  sh.getRange(2, 1, sh.getMaxRows() - 1, VAT.length).clearContent();
+  if (existing.length) sh.getRange(2, 1, existing.length, VAT.length).setValues(existing);
+
+  const rowsN = sh.getMaxRows() - 1;
+  sh.setFrozenRows(1);
+  sh.getRange(1, 1, sh.getMaxRows(), VAT.length).setFontFamily("Arial").setFontSize(10).setVerticalAlignment("middle");
+  sh.getRange(1, 1, 1, VAT.length).setBackground("#2b2f45").setFontColor("#ffffff").setFontWeight("bold");
+  sh.getBandings().forEach(b => b.remove());
+  sh.getRange(2, 1, rowsN, VAT.length).applyRowBanding(SpreadsheetApp.BandingTheme.LIGHT_GREY, false, false);
+  sh.getRange(2, VC["VAT £"], rowsN, 1).setNumberFormat("£#,##0.00");
+  sh.getRange(2, VC.Status, rowsN, 1).setFontWeight("bold").setHorizontalAlignment("center");
+  sh.getRange(2, VC.Key, rowsN, 1).setFontColor("#9aa0b4").setFontSize(8);
+  const rg = sh.getRange(2, VC.Status, rowsN, 1);
+  sh.setConditionalFormatRules(Object.entries(VAT_STATUS_COLOURS).map(([v, [bg, fg]]) =>
+    SpreadsheetApp.newConditionalFormatRule().whenTextEqualTo(v).setBackground(bg).setFontColor(fg).setRanges([rg]).build()));
+  if (!sh.getFilter()) sh.getRange(1, 1, sh.getMaxRows(), VAT.length).createFilter();
+  const W = { "Ordered": 95, "Supplier": 170, "Order number": 150, "VAT £": 80, "Status": 140, "Requested": 125, "Reminded": 125, "Invoice saved": 380, "Key": 70 };
+  Object.entries(W).forEach(([h, w]) => sh.setColumnWidth(VC[h], w));
+  return { total: existing.length };
+}
+
 function out_(obj) { return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON); }
 
 
@@ -296,3 +376,45 @@ function calendar_(events, remove) {
 
 // Run once from the editor (Run > authoriseCalendar) so Google asks for Calendar access
 function authoriseCalendar() { CalendarApp.getDefaultCalendar().getName(); }
+
+
+// ---------- Your purchase sheets, read only (v8) ----------
+// When Invenno is logged out or down the Command Centre reads your stock buys straight from the two sheets that
+// export into Invenno. Nothing in them is ever changed. Only these two sheets can be read this way.
+const PURCHASE_SHEETS = { "Send to S2S": "YOUR_SEND_TO_PREP_SHEET_ID", "Send Home": "YOUR_SEND_HOME_SHEET_ID" };
+// v10 (10 Nov 2026): "Sale Price" too, the price autolist.py puts each new Amazon listing up at (Invenno did the same)
+const PURCHASE_COLS = ["Product Name", "ASIN", "Brand", "Cost Price", "Quantity", "Export Date (UTC yyyy-mm-dd)", "Source URL",
+  "Image URL", "Invenno Row ID", "Invenno Status", "Sale Price"];
+const PURCHASE_NUMS = ["Cost Price", "Quantity", "Sale Price"];   // read as numbers; everything else as the sheet shows it (dates stay yyyy-mm-dd)
+
+function purchases_() {
+  const out = { ok: true, v: 10, sheets: {} };
+  Object.entries(PURCHASE_SHEETS).forEach(([name, id]) => {
+    const ss = SpreadsheetApp.openById(id);
+    const sh = ss.getSheetByName("Pending Purchases") || ss.getSheets()[0];
+    const rng = sh.getDataRange(), vals = rng.getValues(), shown = rng.getDisplayValues();
+    const head = (shown[0] || []).map(String);
+    const idx = PURCHASE_COLS.map(h => head.indexOf(h));
+    const rows = [];
+    for (let r = 1; r < vals.length; r++) {
+      const row = { row: r + 1 };
+      PURCHASE_COLS.forEach((h, i) => { row[h] = idx[i] < 0 ? "" : PURCHASE_NUMS.includes(h) ? vals[r][idx[i]] : shown[r][idx[i]]; });
+      if (row.ASIN) rows.push(row);
+    }
+    // v9: the "Processed" tab too, only so the Command Centre can name the shop of older buys (Source URL)
+    const done = ss.getSheetByName("Processed"), processed = [];
+    if (done && done.getLastRow() > 1) {
+      const dv = done.getDataRange().getDisplayValues(), dh = dv[0].map(String), di = PURCHASE_COLS.map(h => dh.indexOf(h));
+      for (let r = 1; r < dv.length; r++) {
+        const row = { row: r + 1, tab: "Processed" };
+        PURCHASE_COLS.forEach((h, i) => { row[h] = di[i] < 0 ? "" : dv[r][di[i]]; });
+        if (row.ASIN) processed.push(row);
+      }
+    }
+    out.sheets[name] = { rows: rows, processed: processed, missing: PURCHASE_COLS.filter((h, i) => idx[i] < 0) };
+  });
+  return out;
+}
+
+// Run once from the editor (Run > authorisePurchases) so Google asks to let this script read the two sheets
+function authorisePurchases() { Object.values(PURCHASE_SHEETS).forEach(id => SpreadsheetApp.openById(id).getName()); }

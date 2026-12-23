@@ -28,6 +28,8 @@ SERVICES = [
     ("Command Centre", ROOT / "server.py", "--no-browser"),
     ("HUKD monitor", OA / "hukd_monitor.py", "--service"),
     ("LeadSite notifier", OA / "leadsite_leads_monitor.py", "--service"),
+    ("Web sync", ROOT / "web_sync.py", ""),   # pushes to your-site.netlify.app + runs its queued jobs (26 Oct 2026)
+    ("CRM reply watcher", ROOT / "crm_watch.py", "--service"),   # Discord #crm when anyone on the Wholesale CRM emails any inbox (4 Nov 2026)
 ]
 
 
